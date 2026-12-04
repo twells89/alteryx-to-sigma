@@ -7,6 +7,7 @@
 #   FAKE_SIGMA_TOKEN=<text>   what `auth token` prints      (default a counter-based JWT)
 #   FAKE_SIGMA_COUNT=<file>   counter file so each `auth token` yields a new JWT
 [ -n "${FAKE_SIGMA_LOG:-}" ] && echo "$*" >> "$FAKE_SIGMA_LOG"
+[ "${1:-}" = "-p" ] && shift 2
 [ "${1:-}" = "auth" ] || exit 2
 case "${2:-}" in
   --help)

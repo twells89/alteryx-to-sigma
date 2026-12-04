@@ -152,6 +152,13 @@ class SigmaRestAuthTest < Minitest::Test
     assert_equal %w[false true], out.lines.map(&:strip)
   end
 
+  def test_client_credentials_do_not_require_python_when_cli_is_on_path
+    env = { 'PATH' => @bin, 'SIGMA_BASE_URL' => 'https://aws-api.sigmacomputing.com', 'SIGMA_CLIENT_ID' => 'id', 'SIGMA_CLIENT_SECRET' => 'secret' }
+    out, err, ok = ruby('puts Sigma.use_cli_provider?; puts Sigma.refreshable?', env)
+    assert ok, err
+    assert_equal %w[false true], out.lines.map(&:strip)
+  end
+
   def test_bearer_only_env_token_with_no_refresh_source_is_not_refreshable
     out, err, ok = ruby('puts Sigma.refreshable?', { 'SIGMA_API_TOKEN' => 'aaa.bbb.ccc', 'SIGMA_BASE_URL' => 'https://aws-api.sigmacomputing.com' }, with_cli: false)
     assert ok, err

@@ -234,7 +234,7 @@ def _mint_sigma_cli(configured_base=None):
 
     login_hint = "run `sigma auth login` in an interactive terminal"
     # `auth status` writes its report to stderr (stdout is empty), so read both.
-    code, out, err = _cli_run([binary, "auth", "status"] + profile_args)
+    code, out, err = _cli_run([binary] + profile_args + ["auth", "status"])
     report = f"{out}\n{err}"
     if code != 0:
         raise SigmaCliUnavailable(
@@ -272,7 +272,7 @@ def _mint_sigma_cli(configured_base=None):
             warn=True,
         )
 
-    code, out, _err = _cli_run([binary, "auth", "token"] + profile_args)
+    code, out, _err = _cli_run([binary] + profile_args + ["auth", "token"])
     if code != 0:
         raise SigmaCliUnavailable(
             f"`sigma auth token` failed (exit {code}); {login_hint}", warn=True

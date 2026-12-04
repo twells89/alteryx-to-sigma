@@ -63,8 +63,8 @@ class GetTokenCli(unittest.TestCase):
     def test_profile_is_passed_through(self):
         r = self.run_provider("--print-token", env={"SIGMA_CLI_PROFILE": "work (1)"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(any(c.startswith("auth status -p work (1)") for c in self.calls()), self.calls())
-        self.assertTrue(any(c.startswith("auth token -p work (1)") for c in self.calls()), self.calls())
+        self.assertTrue(any(c.startswith("-p work (1) auth status") for c in self.calls()), self.calls())
+        self.assertTrue(any(c.startswith("-p work (1) auth token") for c in self.calls()), self.calls())
 
     def test_bad_profile_name_rejected(self):
         r = self.run_provider("--print-token", env={"SIGMA_CLI_PROFILE": "-x"})

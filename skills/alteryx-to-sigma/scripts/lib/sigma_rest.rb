@@ -153,7 +153,8 @@ module Sigma
     when 'sigma-cli' then true
     else
       method = ENV['SIGMA_AUTH_METHOD']
-      method == 'sigma-cli' || (method != 'client-credentials' && sigma_cli_on_path?)
+      method == 'sigma-cli' ||
+        (method != 'client-credentials' && sigma_cli_on_path? && !python_command.nil?)
     end
   end
 

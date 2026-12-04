@@ -62,7 +62,7 @@ end.parse!
 # --from-env (explicit, or implicitly attempted when no TTY): pull the values
 # already exported in this shell. Reported per-value below.
 $value_sources = {}
-if flags[:from_env] || (!$stdin.tty? && flags[:cid].to_s.empty? && flags[:sec].to_s.empty?)
+if flags[:from_env] || (!flags[:cli] && !$stdin.tty? && flags[:cid].to_s.empty? && flags[:sec].to_s.empty?)
   { base: 'SIGMA_BASE_URL', cid: 'SIGMA_CLIENT_ID', sec: 'SIGMA_CLIENT_SECRET', conn: 'SIGMA_CONNECTION_ID' }.each do |k, var|
     next unless flags[k].to_s.empty? && !ENV[var].to_s.empty?
     flags[k] = ENV[var]
@@ -137,9 +137,10 @@ if flags[:cli]
   end
   abort 'The Sigma CLI route needs Python 3 (scripts/get_token.py). Install Python, or use --client-id/--client-secret.' unless py
 
-  env = {}
-  env['SIGMA_CLI_PROFILE'] = profile unless profile.empty?
-  env['SIGMA_BASE_URL'] = base unless base.empty?
+  env = {
+    'SIGMA_CLI_PROFILE' => profile,
+    'SIGMA_BASE_URL' => base
+  }
   out, err, status = Open3.capture3(env, *py, File.expand_path('get_token.py', __dir__),
                                     '--auth-mode', 'sigma-cli', '--print-export', stdin_data: '')
   unless status.success?
@@ -147,7 +148,7 @@ if flags[:cli]
     warn err.to_s.strip
     warn ''
     warn 'Sign in once in an interactive terminal, then re-run this script:'
-    warn "  sigma auth login#{profile.empty? ? '' : " -p '#{profile}'"}"
+    warn "  sigma#{profile.empty? ? '' : " -p '#{profile}'"} auth login"
     warn '  (install: brew install sigmacomputing/tap/sigma-computing-cli)'
     exit 1
   end

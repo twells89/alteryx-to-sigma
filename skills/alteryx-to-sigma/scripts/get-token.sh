@@ -133,3 +133,5 @@ case "$TOKEN" in
 esac
 
 printf 'export SIGMA_API_TOKEN=%q\n' "$TOKEN"
+printf 'export SIGMA_TOKEN_MINTED_AT=%q\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+printf 'export SIGMA_AUTH_METHOD=%q\n' 'client-credentials'
