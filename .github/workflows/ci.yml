@@ -69,6 +69,22 @@ jobs:
           LC_ALL: en_US.UTF-8
         run: ./corpus/run-corpus.sh --check
 
+  sigma-auth:
+    name: Sigma CLI + client-credential auth (offline, fake sigma)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      # A fake `sigma` binary stands in for the Sigma CLI; no tenant or creds.
+      - run: python3 skills/alteryx-to-sigma/scripts/test/test_get_token.py
+      - run: ruby skills/alteryx-to-sigma/scripts/test/test_sigma_rest_auth.rb
+
   agent-variants:
     name: generated/ agent variants match SKILL.md
     runs-on: ubuntu-24.04
@@ -91,7 +107,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:

@@ -131,11 +131,20 @@ green number.
 | Node | 22+ (to run `converter/cli.mjs`; only needed for a rebuild's `npm ci`) |
 | Ruby | 3.x (orchestrator + assessment scripts) |
 | Python | 3.9+ (corpus checks, gap escalation) |
-| Sigma | An org + OAuth client, and read access to the same warehouse the workflow's Input Data tools point at — Sigma reads it live. Only needed from the POST step onward. |
+| Sigma | An org, either a signed-in Sigma CLI (`sigma auth login`) **or** an OAuth client (id + secret), and read access to the same warehouse the workflow's Input Data tools point at — Sigma reads it live. Only needed from the POST step onward. |
 
 Token minting is shell-neutral: `scripts/get-token.sh` prints the bash
 `export` idiom, and `scripts/get_token.py --workdir <dir>` writes a 0600
 `auth.json` that the Ruby scripts read — so PowerShell and cmd work too.
+
+**Sigma CLI sign-in** needs no client id or secret: run `sigma auth login` once
+(interactive), optionally `ruby scripts/setup.rb --cli` to verify it, and the
+scripts mint tokens with `sigma auth token`, taking the API host from the
+profile. `SIGMA_AUTH_MODE` is `auto` (default: Sigma CLI first, then client
+credentials), `sigma-cli`, or `client-credentials`; `SIGMA_CLI_PROFILE` picks a
+profile and, when set in your environment, pins the run to it. A token minted
+for one host is never sent to another: if `SIGMA_BASE_URL` is set it must match
+the profile's host. See `skills/alteryx-to-sigma/QUICKSTART.md`.
 
 ## Tests
 
@@ -150,6 +159,10 @@ Everything below is offline and creds-free.
 
 # Assessment readout (estate count + lane assignment)
 ./tools/test-assessment-inventory.sh
+
+# Sigma CLI + client-credential auth (fake `sigma` on PATH; no tenant needed)
+python3 skills/alteryx-to-sigma/scripts/test/test_get_token.py
+ruby skills/alteryx-to-sigma/scripts/test/test_sigma_rest_auth.rb
 
 # Gates
 ruby tools/check-alteryx-bundle.rb    # cli.mjs is fresh vs converter/*.ts

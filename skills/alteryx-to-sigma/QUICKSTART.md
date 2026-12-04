@@ -18,19 +18,46 @@ reads the materialized table.
 
 ## Auth (once)
 
+Pick one. Both work with every script here.
+
+**Sigma CLI — no client id or secret.** Sign in with the
+Sigma CLI and the scripts mint tokens
+from that profile (the API host comes from the profile too):
+
+```bash
+brew install sigmacomputing/tap/sigma-computing-cli
+sigma auth login                 # interactive, once; the scripts never run this
+ruby scripts/setup.rb --cli      # optional: verifies the sign-in
+                                 #   [--cli-profile NAME] [--connection-id UUID]
+```
+
+**Client credentials** (service accounts, CI, no CLI installed):
+
 ```bash
 ruby scripts/setup.rb            # prompts, or pass --client-id/--client-secret
 ```
 
-Writes `SIGMA_BASE_URL` / `SIGMA_CLIENT_ID` / `SIGMA_CLIENT_SECRET` to
+This writes `SIGMA_BASE_URL` / `SIGMA_CLIENT_ID` / `SIGMA_CLIENT_SECRET` to
 `~/.claude/settings.json` and `~/.sigma-migration/env`. Every script here
-auto-sources the neutral file, so usually there is nothing else to do. To
-mint a token by hand:
+auto-sources the neutral file, so usually there is nothing else to do.
+
+`SIGMA_AUTH_MODE` picks the source: `auto` (default) tries the Sigma CLI first
+(when `sigma` is on `PATH`), then client credentials; `sigma-cli` and
+`client-credentials` use only that one. `SIGMA_CLI_PROFILE` selects a CLI
+profile; setting it in your environment pins the run to that profile (no
+fallback to client credentials). If `SIGMA_BASE_URL` is also set it must match
+the profile's host, otherwise the CLI token is refused.
+
+To mint a token by hand:
 
 ```bash
 eval "$(scripts/get-token.sh)"                  # bash/zsh
+eval "$(scripts/get-token.sh --auth-mode sigma-cli)"
 python3 scripts/get_token.py --workdir /tmp/alteryx-run   # any shell (PowerShell/cmd)
 ```
+
+A CLI token carries no known age, so on a 401 the scripts re-mint once through
+the CLI and retry.
 
 ## End to end (convert + reuse-check + POST + column-type gate)
 
