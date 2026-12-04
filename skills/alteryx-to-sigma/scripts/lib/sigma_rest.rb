@@ -23,7 +23,17 @@
 #     (age-unknown) — the request helper's 401 handler re-mints ONCE and
 #     retries, then fails loudly.
 #
-# Required env: SIGMA_BASE_URL, SIGMA_CLIENT_ID, SIGMA_CLIENT_SECRET.
+# Auth sources (SIGMA_AUTH_MODE = auto (default) | sigma-cli | client-credentials):
+#   - Sigma CLI: a signed-in `sigma` profile (`sigma auth login`, interactive,
+#     run by a human once). Tokens come from scripts/get_token.py, which runs
+#     `sigma auth token`. SIGMA_BASE_URL is optional on this route (the profile
+#     supplies the host); SIGMA_CLI_PROFILE picks a profile. CLI tokens carry no
+#     known age, so a 401 triggers exactly one re-mint through the CLI.
+#   - Client credentials: SIGMA_BASE_URL, SIGMA_CLIENT_ID, SIGMA_CLIENT_SECRET
+#     (minted in-process; used whenever the Sigma CLI is absent or the mode says so).
+# In auto mode the Sigma CLI is tried first when `sigma` is on PATH, then client
+# credentials. Once a token is minted its method is remembered in
+# SIGMA_AUTH_METHOD so a refresh never silently switches identity.
 # Optional env: SIGMA_API_TOKEN (initial token; refreshed on demand).
 #
 # Usage:
@@ -37,6 +47,7 @@ require 'net/http'
 require 'uri'
 require 'json'
 require 'base64'
+require 'open3'
 require 'time'
 
 # Agent-neutral credential bootstrap. Claude Code injects creds from
@@ -50,6 +61,9 @@ if ENV['SIGMA_CLIENT_ID'].nil? && File.exist?(_neutral_env)
     key, raw = m[1], m[2].strip
     raw = raw[1..-2] if raw.length >= 2 &&
       ((raw.start_with?("'") && raw.end_with?("'")) || (raw.start_with?('"') && raw.end_with?('"')))
+    # A SIGMA_CLI_PROFILE copied from the file is a default, not a caller's
+    # explicit choice; tell the token provider so it does not pin the org.
+    ENV['SIGMA_CLI_PROFILE_FROM_FILE'] = raw if key == 'SIGMA_CLI_PROFILE' && ENV[key].nil?
     ENV[key] ||= raw
   end
 end
@@ -70,10 +84,15 @@ if ENV['SIGMA_API_TOKEN'].nil?
       _auth = JSON.parse(File.read(_auth_path, encoding: 'bom|utf-8'))
       if _auth['SIGMA_API_TOKEN']
         ENV['SIGMA_API_TOKEN'] ||= _auth['SIGMA_API_TOKEN']
-        # get_token.py writes auth.json at mint time, so the file's mtime IS
-        # the token's mint time — record it so auth_token can age the token
-        # out proactively instead of discovering staleness via a mid-phase 401.
-        ENV['SIGMA_TOKEN_MINTED_AT'] ||= File.mtime(_auth_path).utc.iso8601
+        ENV['SIGMA_AUTH_METHOD'] ||= _auth['SIGMA_AUTH_METHOD'] if _auth['SIGMA_AUTH_METHOD']
+        # get_token.py writes auth.json at mint time, so SIGMA_TOKEN_MINTED_AT
+        # (or, for older files, the file's mtime) IS the token's mint time —
+        # record it so auth_token can age the token out proactively instead of
+        # discovering staleness via a mid-phase 401. A Sigma CLI token has no
+        # known mint time (the CLI owns its lifetime), so it stays age-unknown.
+        if _auth['SIGMA_AUTH_METHOD'] != 'sigma-cli'
+          ENV['SIGMA_TOKEN_MINTED_AT'] ||= (_auth['SIGMA_TOKEN_MINTED_AT'] || File.mtime(_auth_path).utc.iso8601)
+        end
       end
       ENV['SIGMA_BASE_URL'] ||= _auth['SIGMA_BASE_URL'] if _auth['SIGMA_BASE_URL']
     rescue JSON::ParserError
@@ -98,8 +117,49 @@ module Sigma
 
   module_function
 
+  # The API host. With a Sigma CLI sign-in SIGMA_BASE_URL may be unset: the first
+  # token mint then stores the profile's host (validated) in ENV.
   def base_url
-    ENV.fetch('SIGMA_BASE_URL') { raise Error, 'SIGMA_BASE_URL not set' }
+    b = ENV['SIGMA_BASE_URL'].to_s
+    if b.empty? && use_cli_provider?
+      refresh_token!
+      b = ENV['SIGMA_BASE_URL'].to_s
+    end
+    raise Error, 'SIGMA_BASE_URL not set (set it, or sign in with the Sigma CLI: sigma auth login)' if b.empty?
+    b
+  end
+
+  # SIGMA_AUTH_MODE: auto (default), sigma-cli, or client-credentials.
+  def auth_mode
+    m = ENV['SIGMA_AUTH_MODE'].to_s.strip
+    m.empty? ? 'auto' : m
+  end
+
+  def sigma_cli_on_path?
+    ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).any? do |dir|
+      %w[sigma sigma.exe].any? { |n| File.file?(File.join(dir, n)) && File.executable?(File.join(dir, n)) }
+    end
+  end
+
+  # True when the next mint should go through scripts/get_token.py (Sigma CLI).
+  #   sigma-cli           -> always
+  #   client-credentials  -> never
+  #   auto                -> when a CLI token is already in use, or when no method
+  #                          is known yet and `sigma` is on PATH. A run that has
+  #                          settled on client credentials stays there.
+  def use_cli_provider?
+    case auth_mode
+    when 'client-credentials' then false
+    when 'sigma-cli' then true
+    else
+      method = ENV['SIGMA_AUTH_METHOD']
+      method == 'sigma-cli' || (method != 'client-credentials' && sigma_cli_on_path?)
+    end
+  end
+
+  # Whether a 401 / stale token can be fixed by minting again.
+  def refreshable?
+    !ENV['SIGMA_CLIENT_ID'].to_s.empty? || use_cli_provider?
   end
 
   # Security (A2): only transmit Sigma credentials to an https://
@@ -119,14 +179,14 @@ module Sigma
   #   - No token anywhere → mint one.
   #   - Known mint time (this process minted it, a parent surfaced
   #     SIGMA_TOKEN_MINTED_AT, or auth.json's mtime) and age > TTL → re-mint
-  #     (requires SIGMA_CLIENT_ID; without creds the stale token is returned
-  #     and the 401 path surfaces the failure loudly).
+  #     (requires SIGMA_CLIENT_ID or a Sigma CLI sign-in; without either the
+  #     stale token is returned and the 401 path surfaces the failure loudly).
   #   - Age unknown (bare env SIGMA_API_TOKEN) → honored as-is; the request
   #     helper's 401 handler re-mints once and retries.
   def auth_token
     tok = @token_mutex.synchronize { @token_override } || ENV['SIGMA_API_TOKEN']
     return refresh_token! if tok.nil? || tok.empty?
-    return refresh_token! if token_stale? && ENV['SIGMA_CLIENT_ID']
+    return refresh_token! if token_stale? && refreshable?
     tok
   end
 
@@ -151,7 +211,8 @@ module Sigma
     !minted.nil? && (Time.now - minted) > TOKEN_TTL_SECONDS
   end
 
-  # Re-do the OAuth client_credentials exchange and store the new token.
+  # Mint a new token and store it — through the Sigma CLI (scripts/get_token.py)
+  # or the OAuth client_credentials exchange, per `use_cli_provider?`.
   # Thread-safe and single-flight: concurrent callers all wait for one
   # exchange and share the result. Returns the new token.
   def refresh_token!
@@ -160,33 +221,92 @@ module Sigma
       @refresh_inflight = true
     end
     begin
-      cid    = ENV.fetch('SIGMA_CLIENT_ID')     { raise AuthError, 'SIGMA_CLIENT_ID not set' }
-      secret = ENV.fetch('SIGMA_CLIENT_SECRET') { raise AuthError, 'SIGMA_CLIENT_SECRET not set' }
-      Sigma.validate_base_url!(base_url)
-      creds = Base64.strict_encode64("#{cid}:#{secret}")
-      uri = URI("#{base_url}/v2/auth/token")
-      req = Net::HTTP::Post.new(uri)
-      req['Authorization'] = "Basic #{creds}"
-      req['Content-Type']  = 'application/x-www-form-urlencoded'
-      req.body = 'grant_type=client_credentials'
-      res = Net::HTTP.start(uri.host, uri.port, use_ssl: true, read_timeout: 30) { |h| h.request(req) }
-      raise AuthError, "token exchange -> #{res.code} #{res.body}" unless res.is_a?(Net::HTTPSuccess)
-      tok = JSON.parse(res.body)['access_token']
-      raise AuthError, "token exchange returned no access_token: #{res.body}" if tok.nil? || tok.empty?
-      now = Time.now
-      @token_mutex.synchronize do
-        @token_override = tok
-        @minted_at = now
-      end
-      # Surface the refreshed token — and its mint time, so child processes
-      # inherit the token's AGE and re-mint on schedule too — to child
-      # processes / shell evals.
-      ENV['SIGMA_API_TOKEN'] = tok
-      ENV['SIGMA_TOKEN_MINTED_AT'] = now.utc.iso8601
-      tok
+      use_cli_provider? ? mint_via_cli_provider! : mint_via_client_credentials!
     ensure
       @token_mutex.synchronize { @refresh_inflight = false }
     end
+  end
+
+  def mint_via_client_credentials!
+    cid    = ENV.fetch('SIGMA_CLIENT_ID')     { raise AuthError, 'SIGMA_CLIENT_ID not set' }
+    secret = ENV.fetch('SIGMA_CLIENT_SECRET') { raise AuthError, 'SIGMA_CLIENT_SECRET not set' }
+    base = ENV['SIGMA_BASE_URL'].to_s
+    raise AuthError, 'SIGMA_BASE_URL not set' if base.empty?
+    Sigma.validate_base_url!(base)
+    creds = Base64.strict_encode64("#{cid}:#{secret}")
+    uri = URI("#{base}/v2/auth/token")
+    req = Net::HTTP::Post.new(uri)
+    req['Authorization'] = "Basic #{creds}"
+    req['Content-Type']  = 'application/x-www-form-urlencoded'
+    req.body = 'grant_type=client_credentials'
+    res = Net::HTTP.start(uri.host, uri.port, use_ssl: true, read_timeout: 30) { |h| h.request(req) }
+    raise AuthError, "token exchange -> #{res.code} #{res.body}" unless res.is_a?(Net::HTTPSuccess)
+    tok = JSON.parse(res.body)['access_token']
+    raise AuthError, "token exchange returned no access_token: #{res.body}" if tok.nil? || tok.empty?
+    now = Time.now
+    @token_mutex.synchronize do
+      @token_override = tok
+      @minted_at = now
+    end
+    # Surface the refreshed token — and its mint time, so child processes
+    # inherit the token's AGE and re-mint on schedule too — to child
+    # processes / shell evals.
+    ENV['SIGMA_API_TOKEN'] = tok
+    ENV['SIGMA_TOKEN_MINTED_AT'] = now.utc.iso8601
+    ENV['SIGMA_AUTH_METHOD'] = 'client-credentials'
+    tok
+  end
+
+  # First usable Python launcher (python3 on POSIX; python / py -3 on Windows).
+  def python_command
+    [%w[python3], %w[python], %w[py -3]].find do |cmd|
+      ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).any? do |dir|
+        %W[#{cmd[0]} #{cmd[0]}.exe].any? { |n| File.file?(File.join(dir, n)) && File.executable?(File.join(dir, n)) }
+      end
+    end
+  end
+
+  # Mint through scripts/get_token.py, the single implementation of the Sigma
+  # CLI route (`sigma auth token`; it never runs the interactive `auth login`).
+  # Once a CLI token is in use, later refreshes pin --auth-mode sigma-cli so they
+  # can never fall through to a different identity.
+  def mint_via_cli_provider!
+    provider = File.expand_path('../get_token.py', __dir__)
+    raise AuthError, "Sigma token provider not found: #{provider}" unless File.file?(provider)
+    py = python_command or raise AuthError, 'Python 3 is required to mint a token from the Sigma CLI (scripts/get_token.py)'
+    pin_cli = auth_mode == 'sigma-cli' || ENV['SIGMA_AUTH_METHOD'] == 'sigma-cli'
+    out, err, status = Open3.capture3(*py, provider, '--print-export',
+                                      '--auth-mode', pin_cli ? 'sigma-cli' : 'auto', stdin_data: '')
+    unless status.success?
+      detail = err.to_s.lines.map(&:strip).reject(&:empty?).last(3).join(' | ')
+      raise AuthError, "Sigma token provider failed#{detail.empty? ? '' : ": #{detail}"}"
+    end
+    values = {}
+    out.each_line do |line|
+      if (m = line.chomp.match(/\Aexport (SIGMA_API_TOKEN|SIGMA_TOKEN_MINTED_AT|SIGMA_AUTH_METHOD|SIGMA_BASE_URL)=(.+)\z/))
+        values[m[1]] = m[2].sub(/\A'(.*)'\z/, '\1')
+      elsif line.chomp == 'unset SIGMA_TOKEN_MINTED_AT'
+        values['SIGMA_TOKEN_MINTED_AT'] = nil
+      end
+    end
+    tok = values['SIGMA_API_TOKEN']
+    raise AuthError, 'Sigma token provider returned no token' if tok.nil? || tok !~ /\A[A-Za-z0-9._~+\/=-]+\z/
+    method = values['SIGMA_AUTH_METHOD']
+    raise AuthError, 'Sigma token provider omitted SIGMA_AUTH_METHOD' unless %w[sigma-cli client-credentials].include?(method)
+    if (base = values['SIGMA_BASE_URL']) && ENV['SIGMA_BASE_URL'].to_s.empty?
+      # The provider validated the profile's host; re-check before sending a bearer to it.
+      Sigma.validate_base_url!(base)
+      ENV['SIGMA_BASE_URL'] = base
+    end
+    minted = values['SIGMA_TOKEN_MINTED_AT'] && (Time.parse(values['SIGMA_TOKEN_MINTED_AT']) rescue nil)
+    @token_mutex.synchronize do
+      @token_override = tok
+      @minted_at = minted
+    end
+    ENV['SIGMA_API_TOKEN'] = tok
+    ENV['SIGMA_AUTH_METHOD'] = method
+    if minted then ENV['SIGMA_TOKEN_MINTED_AT'] = minted.utc.iso8601 else ENV.delete('SIGMA_TOKEN_MINTED_AT') end
+    tok
   end
 
   # Exhaustively read a paginated LIST endpoint: GET `path` with limit=1000
@@ -285,7 +405,7 @@ module Sigma
 
       # Sigma returns 401 with code:"unauthorized" when the bearer expires.
       # Refresh once and retry; on a second 401, surface the error.
-      if res.code.to_i == 401 && attempts == 1 && ENV['SIGMA_CLIENT_ID']
+      if res.code.to_i == 401 && attempts == 1 && refreshable?
         refresh_token!
         next
       end

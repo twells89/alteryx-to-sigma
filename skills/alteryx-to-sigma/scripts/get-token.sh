@@ -1,9 +1,58 @@
 #!/usr/bin/env bash
-# Exchange Sigma client credentials for a bearer token.
+# Mint a Sigma bearer token: the Sigma CLI first (`sigma auth token`), then OAuth
+# client credentials.
 # Usage:  eval "$(scripts/get-token.sh)"
-# Sets SIGMA_API_TOKEN in the calling shell.
+#         eval "$(scripts/get-token.sh --auth-mode sigma-cli)"
+# Sets SIGMA_API_TOKEN (and SIGMA_AUTH_METHOD, SIGMA_TOKEN_MINTED_AT, plus
+# SIGMA_BASE_URL when the host came from the Sigma CLI profile) in the calling
+# shell.
+#
+# Auth mode: --auth-mode or SIGMA_AUTH_MODE = auto (default), sigma-cli, or
+# client-credentials. With Python, the canonical get_token.py handles every
+# mode. Without Python only client credentials work (the Sigma CLI route needs
+# Python). SIGMA_CLI_PROFILE selects a Sigma CLI profile; unset uses its default.
+# Sign in once with `sigma auth login` (interactive; this script never runs it).
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AUTH_MODE="${SIGMA_AUTH_MODE:-auto}"
+if [ "$#" -gt 0 ]; then
+  if [ "$#" -eq 2 ] && [ "$1" = "--auth-mode" ]; then
+    AUTH_MODE="$2"
+  elif [ "$#" -eq 1 ] && [[ "$1" == --auth-mode=* ]]; then
+    AUTH_MODE="${1#--auth-mode=}"
+  else
+    echo "Usage: get-token.sh [--auth-mode auto|sigma-cli|client-credentials]" >&2
+    exit 64
+  fi
+fi
+case "$AUTH_MODE" in
+  auto|sigma-cli|client-credentials) ;;
+  *) echo "Error: auth mode must be auto, sigma-cli, or client-credentials" >&2; exit 64 ;;
+esac
+
+# Prefer the canonical provider whenever any common Python launcher is available
+# (python3 on POSIX, python/py on Windows Git Bash). One implementation of the
+# Sigma CLI + client-credential logic, shared with the Ruby scripts.
+PYTHON=()
+if command -v python3 >/dev/null 2>&1; then
+  PYTHON=(python3)
+elif command -v python >/dev/null 2>&1; then
+  PYTHON=(python)
+elif command -v py >/dev/null 2>&1; then
+  PYTHON=(py -3)
+fi
+if [ "${#PYTHON[@]}" -gt 0 ]; then
+  exec "${PYTHON[@]}" "$SCRIPT_DIR/get_token.py" \
+    --print-export --auth-mode "$AUTH_MODE"
+fi
+
+# ── Python-free fallback: client credentials only ───────────────────────────
+if [ "$AUTH_MODE" = "sigma-cli" ]; then
+  echo "Error: the Sigma CLI route needs Python 3 (scripts/get_token.py). Install Python, or use client credentials." >&2
+  exit 1
+fi
 
 # Agent-neutral credential bootstrap. Claude Code auto-loads creds from
 # ~/.claude/settings.json into the env; other agents (Cursor, Cortex Code, plain

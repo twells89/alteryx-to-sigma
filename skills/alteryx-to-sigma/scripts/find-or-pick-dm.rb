@@ -74,9 +74,11 @@ OptionParser.new do |p|
 end.parse!
 %i[sig out].each { |k| abort "missing --#{k}" unless opts[k] }
 
-BASE = ENV.fetch('SIGMA_BASE_URL')
 $LOAD_PATH.unshift File.expand_path('lib', __dir__)
 require 'sigma_rest'
+# With a Sigma CLI sign-in SIGMA_BASE_URL may be unset; Sigma.base_url takes the
+# profile's host (validated) after the first token mint.
+BASE = Sigma.base_url
 
 # DM-shortlisting scans many candidates and is called per-follower in cluster
 # orchestration — auto-refresh on 401 to survive long batch runs.
@@ -94,7 +96,7 @@ def http_get(path)
     # loopback WEBrick stub offline (hardcoded TLS made the scan untestable, which
     # is how the recency-window bug shipped with a green suite).
     res = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == 'https', read_timeout: 30) { |h| h.request(req) }
-    if res.code.to_i == 401 && attempts == 1 && ENV['SIGMA_CLIENT_ID']
+    if res.code.to_i == 401 && attempts == 1 && Sigma.refreshable?
       Sigma.refresh_token!
       next
     end

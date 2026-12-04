@@ -6,7 +6,14 @@
 # get-token.sh and lib/sigma_rest.rb fall back to the neutral file when the
 # env vars aren't already set, so the skill works under any agent.
 #
-# THE USER RUNS THIS ONCE, in a real terminal. Three modes:
+# Sigma CLI sign-in needs no client id/secret at all — the scripts mint tokens
+# from a signed-in `sigma` profile (`sigma auth login`, interactive, run once by
+# a human). `ruby scripts/setup.rb --cli` checks that sign-in works and stores
+# only the optional extras (--cli-profile, --connection-id, --base-url); it
+# never stores or asks for a secret.
+#
+# THE USER RUNS THIS ONCE, in a real terminal. Four modes:
+#   * Sigma CLI (--cli): verifies the signed-in CLI profile, stores no secret.
 #   * interactive (a TTY): prompts for each value (secret hidden), OR
 #   * flags (no TTY / automation):
 #       ruby scripts/setup.rb --client-id <id> --client-secret <secret> \
@@ -24,6 +31,7 @@
 require 'io/console'
 require 'json'
 require 'fileutils'
+require 'open3'
 require 'optparse'
 require 'uri'
 begin
@@ -38,12 +46,15 @@ DEFAULT_BASE  = "https://aws-api.sigmacomputing.com"
 
 flags = {}
 OptionParser.new do |p|
-  p.banner = "usage: ruby scripts/setup.rb [--client-id ID --client-secret SECRET] " \
+  p.banner = "usage: ruby scripts/setup.rb [--cli [--cli-profile NAME]] " \
+             "[--client-id ID --client-secret SECRET] " \
              "[--base-url URL] [--connection-id UUID] [--from-env]"
   p.on('--base-url URL',       "Sigma API base URL (default: #{DEFAULT_BASE})") { |v| flags[:base] = v }
   p.on('--client-id ID',       'Sigma API client id (not a secret)')            { |v| flags[:cid]  = v }
   p.on('--client-secret SEC',  'Sigma API client secret')                       { |v| flags[:sec]  = v }
   p.on('--connection-id UUID', 'full warehouse-connection UUID (optional)')     { |v| flags[:conn] = v }
+  p.on('--cli', 'use the signed-in Sigma CLI (`sigma auth login`); verifies it and stores NO client id/secret') { flags[:cli] = true }
+  p.on('--cli-profile NAME', 'Sigma CLI profile to use (sets SIGMA_CLI_PROFILE; default: the CLI\'s default profile)') { |v| flags[:cli_profile] = v }
   p.on('--from-env', 'read SIGMA_CLIENT_ID/SIGMA_CLIENT_SECRET/SIGMA_BASE_URL/SIGMA_CONNECTION_ID from the environment (no prompts, nothing echoed)') { flags[:from_env] = true }
   p.on('-h', '--help') { puts p; exit 0 }
 end.parse!
@@ -88,7 +99,87 @@ def upsert_neutral_env(pairs)
   File.chmod(0o600, NEUTRAL_PATH)
 end
 
+# ── Sigma CLI mode ───────────────────────────────────────────────────────────
+# Verify the signed-in CLI profile by minting one token through get_token.py
+# (which runs `sigma auth status` / `sigma auth token`, never `sigma auth login`),
+# then persist only the non-secret extras the user passed. The token itself is
+# never printed or stored.
+def validate_sigma_base!(base)
+  return if ENV['SIGMA_ALLOW_INSECURE_BASE_URL'] == '1'
+  u = (URI.parse(base) rescue nil)
+  h = u&.host&.downcase
+  abort "SIGMA_BASE_URL must use https:// (got '#{base}')." unless u&.scheme == 'https'
+  abort "SIGMA_BASE_URL host '#{h}' is not a sigmacomputing.com host." unless h == 'sigmacomputing.com' || h&.end_with?('.sigmacomputing.com')
+end
+
+def upsert_settings_env(pairs)
+  settings = File.exist?(SETTINGS_PATH) ? JSON.parse(File.read(SETTINGS_PATH)) : {}
+  settings["env"] ||= {}
+  pairs.each { |k, v| settings["env"][k] = v }
+  FileUtils.mkdir_p(File.dirname(SETTINGS_PATH))
+  File.write(SETTINGS_PATH, JSON.pretty_generate(settings))
+end
+
+if flags[:cli]
+  profile = flags[:cli_profile].to_s.strip
+  unless profile.empty? || profile.match?(/\A[A-Za-z0-9_][A-Za-z0-9._@ ()-]{0,127}\z/)
+    abort "--cli-profile must be a profile name (letters, digits, '.', '_', '@', '-', spaces, parentheses; not starting with '-')"
+  end
+  base = flags[:base].to_s
+  validate_sigma_base!(base) unless base.empty?
+  conn = flags[:conn].to_s
+  conn = ENV['SIGMA_CONNECTION_ID'].to_s if conn.empty?
+
+  py = [%w[python3], %w[python], %w[py -3]].find do |cmd|
+    ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).any? do |dir|
+      %W[#{cmd[0]} #{cmd[0]}.exe].any? { |n| File.file?(File.join(dir, n)) && File.executable?(File.join(dir, n)) }
+    end
+  end
+  abort 'The Sigma CLI route needs Python 3 (scripts/get_token.py). Install Python, or use --client-id/--client-secret.' unless py
+
+  env = {}
+  env['SIGMA_CLI_PROFILE'] = profile unless profile.empty?
+  env['SIGMA_BASE_URL'] = base unless base.empty?
+  out, err, status = Open3.capture3(env, *py, File.expand_path('get_token.py', __dir__),
+                                    '--auth-mode', 'sigma-cli', '--print-export', stdin_data: '')
+  unless status.success?
+    warn 'Sigma CLI sign-in check failed:'
+    warn err.to_s.strip
+    warn ''
+    warn 'Sign in once in an interactive terminal, then re-run this script:'
+    warn "  sigma auth login#{profile.empty? ? '' : " -p '#{profile}'"}"
+    warn '  (install: brew install sigmacomputing/tap/sigma-computing-cli)'
+    exit 1
+  end
+  host = out[/^export SIGMA_BASE_URL=(\S+)/, 1] || base.then { |b| b.empty? ? ENV['SIGMA_BASE_URL'].to_s : b }
+
+  pairs = {}
+  pairs['SIGMA_CLI_PROFILE']  = profile unless profile.empty?
+  pairs['SIGMA_BASE_URL']     = base unless base.empty?
+  pairs['SIGMA_CONNECTION_ID'] = conn unless conn.empty?
+  unless pairs.empty?
+    upsert_settings_env(pairs)
+    upsert_neutral_env(pairs)
+  end
+
+  puts 'Sigma CLI sign-in verified — a token was minted from the CLI (not printed or stored).'
+  puts "  API host:            #{host.empty? ? '(from the CLI profile)' : host}"
+  puts "  CLI profile:         #{profile.empty? ? "(the CLI's default profile)" : profile}"
+  puts "  SIGMA_CONNECTION_ID: #{conn.empty? ? '(skipped)' : conn}"
+  puts
+  if pairs.empty?
+    puts 'Nothing needed storing: the scripts read the signed-in CLI directly. No client id or secret is used.'
+  else
+    puts "Saved #{pairs.keys.join(', ')} to:"
+    puts "  #{SETTINGS_PATH}  (Claude Code auto-loads this)"
+    puts "  #{NEUTRAL_PATH}  (any other agent / shell)"
+  end
+  puts 'Tokens last about an hour; the scripts re-mint through the CLI automatically.'
+  exit 0
+end
+
 puts "Sigma credential setup — the user runs this ONCE (interactive or via flags)."
+puts "(Prefer the Sigma CLI? `sigma auth login`, then `ruby scripts/setup.rb --cli` — no client secret needed.)"
 puts "Values are stored in #{SETTINGS_PATH} and loaded automatically into every Claude Code session."
 puts
 
@@ -111,6 +202,9 @@ if need_prompt && !interactive
   warn '  ruby scripts/setup.rb \\'
   warn "    --client-id <SIGMA_CLIENT_ID> --client-secret '<SIGMA_CLIENT_SECRET>' \\"
   warn "    [--base-url #{DEFAULT_BASE}] [--connection-id <uuid>]"
+  warn ''
+  warn '  # or, with no client secret at all (Sigma CLI signed in via `sigma auth login`):'
+  warn '  ruby scripts/setup.rb --cli'
   warn ''
   warn '…or run it once from a real terminal (it will prompt). Never inline the'
   warn 'secret into a shared command log — prefer the interactive prompt when a'

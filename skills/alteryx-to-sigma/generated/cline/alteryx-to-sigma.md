@@ -35,11 +35,20 @@ Run from this skill directory.
 
 - An Alteryx `.yxmd` (or `.yxmc`) export of the workflow. Designer → Save.
   No Alteryx Server/Gallery credentials are required.
-- Sigma credentials, stored once with `ruby scripts/setup.rb` (writes
-  `~/.claude/settings.json` + `~/.sigma-migration/env`; every script here
-  auto-sources the neutral file). To mint a token by hand:
-  `eval "$(scripts/get-token.sh)"`, or `python3 scripts/get_token.py
-  --workdir <dir>` on a shell that cannot run the bash idiom.
+- Sigma auth, either of:
+  - **Sigma CLI** (no client id/secret): `sigma auth login` once, interactively
+    (never from a script); `ruby scripts/setup.rb --cli` verifies it. Tokens are
+    minted with `sigma auth token`, and the API host comes from the profile.
+    `SIGMA_CLI_PROFILE` picks a profile; an explicit one pins the run to it.
+  - **Client credentials**, stored once with `ruby scripts/setup.rb` (writes
+    `~/.claude/settings.json` + `~/.sigma-migration/env`; every script here
+    auto-sources the neutral file).
+
+  `SIGMA_AUTH_MODE` = `auto` (default: Sigma CLI first when `sigma` is on
+  `PATH`, then client credentials) | `sigma-cli` | `client-credentials`. To mint
+  a token by hand: `eval "$(scripts/get-token.sh)"`, or `python3
+  scripts/get_token.py --workdir <dir>` on a shell that cannot run the bash
+  idiom.
 - The same warehouse the workflow's Input Data tools read. Sigma reads it
   live; `--database` / `--schema` override the path parsed from the ODBC
   File string when the `.yxmd` was built against a different catalog.
